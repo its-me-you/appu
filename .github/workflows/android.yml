@@ -1,0 +1,253 @@
+name: Build BroRaa native app
+
+# Runs on its own every time you upload changes, and you can also start it by hand:
+# Actions tab > "Build BroRaa native app" > Run workflow.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # lets the workflow put the APK on the Releases page
+
+concurrency:
+  group: android-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v5
+
+      - name: Find the project files (inside the zip you uploaded, or in folders)
+        shell: bash
+        run: |
+          MARK="app/src/main/java/com/broraa/messenger/AppGraph.kt"
+          # Every project carries a version number in app/version.txt. The newest copy wins, so old files that are
+          # still lying in the repository can never be built by accident.
+          num() { local n; n=$(tr -cd '0-9' | head -c 12); echo "${n:-0}"; }
+          BEST=""; BEST_VER=-1
+
+          # 1) zip files in the repository
+          mapfile -d '' ZIPS < <(find . -maxdepth 3 -path ./.git -prune -o -type f -iname '*.zip' -print0)
+          for Z in "${ZIPS[@]}"; do
+            LIST=$(unzip -Z1 "$Z" 2>/dev/null || true)
+            grep -q "$MARK" <<< "$LIST" || continue
+            VFILE=$(grep -m1 -E '(^|/)app/version\.txt$' <<< "$LIST" || true)
+            VER=0
+            if [ -n "$VFILE" ]; then VER=$(unzip -p "$Z" "$VFILE" | num); fi
+            echo "Zip $Z holds the project, version $VER"
+            if [ "$VER" -gt "$BEST_VER" ]; then BEST="$Z"; BEST_VER=$VER; fi
+          done
+
+          # 2) files that were uploaded unpacked (main folder or a folder inside it)
+          FOUND=$(find . -maxdepth 12 -path ./.git -prune -o -type f -path "*/$MARK" -print | head -1 || true)
+          if [ -n "$FOUND" ]; then
+            DIR="${FOUND%/$MARK}"
+            VER=0
+            if [ -f "$DIR/app/version.txt" ]; then VER=$(num < "$DIR/app/version.txt"); fi
+            echo "Unpacked files in '$DIR', version $VER"
+            if [ "$VER" -gt "$BEST_VER" ]; then BEST="$DIR"; BEST_VER=$VER; fi
+          fi
+
+          if [ -z "$BEST" ]; then
+            {
+              echo "## ❌ The BroRaa project files are not in this repository"
+              echo ""
+              echo "Easiest fix (works on a phone too): on the repository's main page tap **Add file → Upload files**, choose the file **BroRaa-Native.zip** (do NOT unzip it), then tap **Commit changes**."
+              echo ""
+              echo "This is what the repository contains right now:"
+              echo '```'
+              find . -maxdepth 3 -path ./.git -prune -o -print | head -80
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::The BroRaa project files are not in this repository. Upload BroRaa-Native.zip (see the Summary of this run)."
+            exit 1
+          fi
+
+          if [ "$BEST" != "." ]; then
+            # Unpack or copy the chosen project over a clean main folder (only inside this build).
+            rm -rf "$RUNNER_TEMP/proj" "$RUNNER_TEMP/keep"; mkdir -p "$RUNNER_TEMP/proj" "$RUNNER_TEMP/keep"
+            if [ -f "$BEST" ]; then
+              unzip -q "$BEST" -d "$RUNNER_TEMP/proj"
+              ZF=$(find "$RUNNER_TEMP/proj" -type f -path "*/$MARK" | head -1 || true)
+              SRC="${ZF%/$MARK}"
+            else
+              cp -a "$BEST"/. "$RUNNER_TEMP/proj/"
+              SRC="$RUNNER_TEMP/proj"
+            fi
+            if [ -f app/google-services.json ]; then cp app/google-services.json "$RUNNER_TEMP/keep/"; fi
+            rm -rf app keystore scripts docs relay build.gradle.kts settings.gradle.kts gradle.properties
+            cp -a "$SRC"/. ./
+            if [ -f "$RUNNER_TEMP/keep/google-services.json" ]; then cp "$RUNNER_TEMP/keep/google-services.json" app/; fi
+          fi
+          if [ ! -f settings.gradle.kts ] || [ ! -f app/build.gradle.kts ]; then
+            echo "::error::settings.gradle.kts or app/build.gradle.kts is missing"
+            exit 1
+          fi
+          echo "Building project version $BEST_VER from $BEST"
+          echo "### 📦 Built from: \`$BEST\` (version $BEST_VER)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove leftover files from older versions (only inside this build, your repository is not touched)
+        run: |
+          for f in \
+            app/src/main/java/com/broraa/messenger/FileSaver.kt \
+            app/src/main/java/com/broraa/messenger/CallService.kt \
+            app/src/main/java/com/broraa/messenger/Push.kt \
+            app/src/main/java/com/broraa/messenger/WebBridge.kt \
+            app/src/main/java/com/broraa/messenger/Notifier.kt \
+            app/src/main/java/com/broraa/messenger/BroRaaMessagingService.kt \
+            app/src/main/res/layout/activity_main.xml \
+            app/src/main/res/drawable-nodpi/ic_splash.png \
+            app/src/main/res/drawable-mdpi/ic_stat_heart.png \
+            app/src/main/res/drawable-hdpi/ic_stat_heart.png \
+            app/src/main/res/drawable-xhdpi/ic_stat_heart.png \
+            app/src/main/res/drawable-xxhdpi/ic_stat_heart.png \
+            app/src/main/res/drawable-xxxhdpi/ic_stat_heart.png \
+            app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png \
+            app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png \
+            app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png \
+            app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png \
+            app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png \
+            app/src/main/res/drawable/ic_launcher_foreground.xml \
+            app/src/main/res/drawable/ic_splash.xml \
+            app/src/main/res/drawable/ic_stat_heart.xml \
+            app/src/main/java/com/broraa/messenger/service/LiveService.kt \
+            app/src/main/java/com/broraa/messenger/service/BootReceiver.kt \
+            app/src/main/java/com/broraa/messenger/core/LiveNotify.kt
+          do
+            if [ -e "$f" ]; then rm -f "$f"; echo "removed old file: $f"; fi
+          done
+          # a Groovy build file would win over the .kts one, so make sure none is left
+          rm -f build.gradle settings.gradle app/build.gradle
+          echo "Clean-up done."
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          # The old default ("tools platform-tools") fails today because the package "tools" no longer exists.
+          packages: platform-tools
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.9"
+
+      - name: Add your Firebase file (turns on notifications while the app is closed)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            if python3 - <<'PY'
+          import json, sys
+          try:
+              d = json.load(open("app/google-services.json"))
+          except Exception as e:
+              print("NOT_JSON:", e); sys.exit(1)
+          pk = [c["client_info"]["android_client_info"]["package_name"] for c in d.get("client", [])]
+          print("PACKAGES:", ",".join(pk))
+          sys.exit(0 if "com.broraa.messenger" in pk else 2)
+          PY
+            then
+              echo "Firebase file found and it is for com.broraa.messenger."
+              echo "### 🔔 Firebase file: included ✅" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::The GOOGLE_SERVICES_JSON secret is not a correct google-services.json for the package com.broraa.messenger. Redo README step 2."
+              echo "### 🔔 Firebase file: the secret GOOGLE_SERVICES_JSON is wrong ❌ (it must be the full text of google-services.json for the package com.broraa.messenger)" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          else
+            echo "::warning::The GOOGLE_SERVICES_JSON secret is missing, so this app is built WITHOUT the Firebase file. See README step 2."
+            echo "### 🔔 Firebase file: NOT included ⚠️ — add the secret GOOGLE_SERVICES_JSON (README step 2) for notifications while the app is closed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Add your own signing key (optional)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "RELEASE_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "Using your own signing key."
+          else
+            echo "No own signing key set: using the key that is included in the project (fine for a private app)."
+          fi
+
+      - name: Build the APK
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          gradle --no-daemon --console=plain --stacktrace :app:assembleRelease 2>&1 | tee build.log
+
+      - name: Explain what happened (read this if the build is red)
+        if: always()
+        run: |
+          {
+            if [ "${{ steps.build.outcome }}" = "success" ]; then
+              echo "## ✅ Build worked"
+              echo "Your app is on the **Releases** page (right side of the repository's main page) as **BroRaa.apk**."
+            else
+              echo "## ❌ The build stopped. Copy ALL the lines below and send them to Claude"
+              echo ""
+              echo '```'
+              if [ -f build.log ]; then
+                grep -n -A8 "What went wrong" build.log | head -60 || true
+                echo "----- error lines -----"
+                grep -E "^e: |error:|Execution failed|Could not " build.log | head -40 || true
+                echo "----- first lines of the log -----"
+                head -30 build.log || true
+              else
+                echo "No log file was made."
+              fi
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the full log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Stop here if the build failed
+        if: steps.build.outcome != 'success'
+        run: exit 1
+
+      - name: Name the file
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk BroRaa.apk
+          ls -lh BroRaa.apk
+
+      - name: Keep the APK (Actions page > this run > Artifacts)
+        uses: actions/upload-artifact@v6
+        with:
+          name: BroRaa-APK
+          path: BroRaa.apk
+          if-no-files-found: error
+
+      - name: Put the APK on the Releases page (easiest to download on a phone)
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: latest
+          name: BroRaa latest
+          body: "Newest BroRaa native Android app, build ${{ github.run_number }}. Download BroRaa.apk below and open it on your phone."
+          files: BroRaa.apk
+          make_latest: true
